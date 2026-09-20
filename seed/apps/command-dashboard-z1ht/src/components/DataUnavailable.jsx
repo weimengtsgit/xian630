@@ -21,8 +21,8 @@ export function DataUnavailable({
         <p className="du-tried">已尝试的数据源：{triedSources.filter(Boolean).join('、')}</p>
       )}
       {onRetry && (
-        <button type="button" className="btn-refresh" onClick={onRetry} disabled={refreshing}>
-          {refreshing ? '重试中…' : '手动重试'}
+        <button type="button" className="btn-refresh" onClick={onRetry} disabled={retrying}>
+          {retrying ? '重试中…' : '手动重试'}
         </button>
       )}
       {!compact && (

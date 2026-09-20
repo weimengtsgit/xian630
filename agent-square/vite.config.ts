@@ -23,6 +23,8 @@ function readApps(): StoreApp[] {
 }
 
 function writeApps(apps: StoreApp[]) {
+  // 全新环境 runtime-data/ 不存在（api-apps.json 不入库），写前确保目录存在
+  fs.mkdirSync(path.dirname(storeFile), { recursive: true });
   fs.writeFileSync(storeFile, JSON.stringify(apps, null, 2));
 }
 
