@@ -21,10 +21,14 @@
 |---|---|
 | 版本 | `20260709-131328-f86a6197` |
 | 容器名 | `interface-agent-20260709-131328-f86a6197` |
-| 线上地址 | http://220.154.5.91:18020/ |
+| 访问地址 | `XIAN630_SITE_ORIGIN:18020/` |
 | 备份 | `/opt/xian630/backups/<timestamp>-interface-agent-pm2-to-container/` |
 
 ## 部署步骤
+
+部署前设置 `XIAN630_SSH_TARGET`（如 `root@主机`）和 `XIAN630_SITE_ORIGIN`（浏览器访问的协议和主机，省略端口）。
+
+在宿主机 `/opt/ai-prototype-workbench/.env` 设置浏览器访问的 `PUBLIC_BASE_URL`，同机时填站点主机的 18020 端口。保留现有凭据和持久卷。如启用流水线回调，`PIPELINE_STAGE_COMPLETE_URL` 使用服务端可达、以 `/api/stages/agent-prototype` 结尾的完整地址。
 
 ```bash
 # 1. 设置版本号
@@ -35,14 +39,14 @@ rsync -avz \
   --exclude node_modules --exclude dist --exclude .env --exclude '*.bak*' \
   --exclude test --exclude tests --exclude .git \
   -e "ssh" \
-  ./interface-agent/ root@220.154.5.91:/tmp/ia-build-$VERSION/
+  ./interface-agent/ "${XIAN630_SSH_TARGET}:/tmp/ia-build-$VERSION/"
 
 # 3. 在线上构建镜像
-ssh root@220.154.5.91 \
+ssh "${XIAN630_SSH_TARGET}" \
   "podman build -t localhost/interface-agent:$VERSION /tmp/ia-build-$VERSION/"
 
 # 4. 备份当前部署（容器 stop 前先存）—— 必须包含 SQLite 热备（见下方「部署前备份」）
-ssh root@220.154.5.91 << 'EOF'
+ssh "${XIAN630_SSH_TARGET}" << 'EOF'
 set -euo pipefail
 BACKUP_DIR="/opt/xian630/backups/$(date +%Y%m%d-%H%M%S)-interface-agent"
 mkdir -p "$BACKUP_DIR"
@@ -68,10 +72,10 @@ rm -f "/var/lib/interface-agent/$BACKUP_NAME"
 EOF
 
 # 5. 停止旧容器
-ssh root@220.154.5.91 "podman stop interface-agent-<old-version> && podman rm interface-agent-<old-version>"
+ssh "${XIAN630_SSH_TARGET}" "podman stop interface-agent-<old-version> && podman rm interface-agent-<old-version>"
 
 # 6. 启动新容器
-ssh root@220.154.5.91 << EOF
+ssh "${XIAN630_SSH_TARGET}" << EOF
 podman run -d \
   --name "interface-agent-$VERSION" \
   --restart unless-stopped \
@@ -82,10 +86,10 @@ podman run -d \
 EOF
 
 # 7. 验证
-curl -s http://220.154.5.91:18020/health
+curl -s "${XIAN630_SITE_ORIGIN%/}:18020/health"
 
 # 8. 清理
-ssh root@220.154.5.91 "rm -rf /tmp/ia-build-$VERSION"
+ssh "${XIAN630_SSH_TARGET}" "rm -rf /tmp/ia-build-$VERSION"
 ```
 
 ## 版本机制持久化与运维
@@ -119,7 +123,7 @@ SQLite 启动时自动开启 WAL、外键和 busy timeout，并在容器关闭�
 ```bash
 # 方式一：用镜像内 better-sqlite3 在线热备（推荐，容器不停）
 TS=$(date +%Y%m%d-%H%M%S)
-ssh root@220.154.5.91 << EOF
+ssh "${XIAN630_SSH_TARGET}" << EOF
 set -euo pipefail
 podman exec -e BACKUP_PATH="/var/lib/interface-agent/backup-$TS.db" interface-agent-<old-version> \
   node --input-type=module -e '
@@ -135,7 +139,7 @@ rm -f "/var/lib/interface-agent/backup-$TS.db"
 EOF
 
 # 方式二：停容器后直接从持久卷复制（最稳，需要短暂停服）
-ssh root@220.154.5.91 \
+ssh "${XIAN630_SSH_TARGET}" \
   "cp /var/lib/interface-agent/interface-agent.db /opt/xian630/backups/interface-agent-db-$TS.db"
 ```
 
@@ -192,7 +196,7 @@ interface-agent 的"恰好一次"保证需要**外部协作**才能完全闭合�
 
 部署完成后逐项验证：
 
-1. **健康**：`curl -s http://220.154.5.91:18020/health` → `{ok:true}`。
+1. **健康**：`curl -s ${XIAN630_SITE_ORIGIN%/}:18020/health` → `{ok:true}`。
 2. **会话恢复**：打开同一 `projectname`，确认恢复到部署前的活跃会话与已确认版本
    （验证 SQLite 持久化生效）。
 3. **版本预览**：在版本树里切换到任意历史版本，预览正常加载（验证 Blade OS 版本文件仍可读）。

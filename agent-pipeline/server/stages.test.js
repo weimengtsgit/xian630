@@ -10,6 +10,21 @@ test('read 初始全 pending', () => {
   assert.ok(store.read().every(s => s.status === 'pending'))
 })
 
+test('公开地址覆盖界面解析链接，其余阶段和原配置保持一致', () => {
+  const stageConfig = CONFIG.map(s => ({ ...s }))
+  const prototype = stageConfig.find(s => s.key === 'agent-prototype')
+  prototype.url = 'http://legacy.example:18020/'
+
+  const store = createStageStore(stageConfig, 'https://interface.example/')
+  assert.equal(store.read().find(s => s.key === 'agent-prototype').url, 'https://interface.example/')
+  assert.equal(store.read().find(s => s.key === 'agent-business').url, 'http://x')
+  assert.equal(prototype.url, 'http://legacy.example:18020/')
+  assert.equal(createStageStore(stageConfig).read().find(s => s.key === 'agent-prototype').url, prototype.url)
+
+  prototype.url = ''
+  assert.equal(createStageStore(stageConfig).read().find(s => s.key === 'agent-prototype').url, '')
+})
+
 test('update 改内存状态（不写盘）', () => {
   const store = createStageStore(CONFIG)
   const next = store.update('agent-business', { status: 'working' })

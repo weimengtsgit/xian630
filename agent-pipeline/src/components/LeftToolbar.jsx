@@ -10,10 +10,11 @@ import {
   Store,
   GitBranch,
 } from 'lucide-react'
+import { serviceUrl } from '../serviceLinks.js'
 
 const menuItems = [
-  { label: '首页', icon: Home, href: 'http://10.253.28.62:8000/' },
-  { label: '智能体广场', icon: Store, href: 'http://10.253.28.62:18016/' },
+  { label: '首页', icon: Home, href: serviceUrl(8000, import.meta.env.VITE_FACTORY_PORTAL_URL) },
+  { label: '智能体广场', icon: Store, href: serviceUrl(18016, import.meta.env.VITE_AGENT_SQUARE_URL) },
   { label: '智能体流水线', icon: GitBranch },
   { label: '导航', icon: Compass },
   { label: '图层', icon: Layers },

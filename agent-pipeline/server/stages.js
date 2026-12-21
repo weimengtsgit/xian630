@@ -20,15 +20,18 @@ function readConfig() {
 export function DEFAULT_CONFIG() {
   return [
     { key: 'agent-business', name: '业务逻辑', url: 'https://115.190.228.77:18701' },
-    { key: 'agent-prototype', name: '界面解析', url: 'http://10.253.28.62:18020' },
+    { key: 'agent-prototype', name: '界面解析', url: '' },
     { key: 'agent-data', name: '数据抓取', url: '' },
     { key: 'agent-production', name: '生产交付', url: '' }
   ]
 }
 
 // 内存状态 store：状态只存内存（重启/reset 回全 pending），不写盘。
-export function createStageStore(config) {
-  const cfg = Array.from(config)
+export function createStageStore(config, interfaceAgentPublicUrl = '') {
+  // 界面解析的浏览器地址与服务间调用地址分别配置。
+  const cfg = Array.from(config, stage => stage.key === 'agent-prototype'
+    ? { ...stage, url: interfaceAgentPublicUrl || stage.url }
+    : { ...stage })
   const state = new Map()
   for (const s of cfg) state.set(s.key, 'pending')
 
@@ -62,4 +65,4 @@ export function createStageStore(config) {
   }
 }
 
-export const store = createStageStore(readConfig())
+export const store = createStageStore(readConfig(), process.env.INTERFACE_AGENT_PUBLIC_URL)

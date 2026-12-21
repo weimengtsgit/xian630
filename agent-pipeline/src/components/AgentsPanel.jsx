@@ -10,6 +10,7 @@ import {
   BarChart3,
   Code2
 } from 'lucide-react'
+import { serviceUrl } from '../serviceLinks.js'
 import './AgentsPanel.css'
 
 // 流水线节点元信息：图标 / 名称 / 类型 / 职责描述
@@ -47,7 +48,8 @@ function AgentNode({ id, status, url, projectname, projectId }) {
   const meta = AGENT_META[id] || { icon: Bot, name: id, type: '', desc: '' }
   const Icon = meta.icon
   const st = status || 'pending'
-  const hasUrl = !!url
+  const link = id === 'agent-prototype' ? serviceUrl(18020, url) : url
+  const hasUrl = !!link
   const succeeded = st === 'succeeded'
   const failed = st === 'failed'
   const running = st === 'running'
@@ -75,7 +77,10 @@ function AgentNode({ id, status, url, projectname, projectId }) {
         .then(r => r.ok ? r.json() : Promise.reject(new Error(`${r.status}`)))
         .then(data => {
           if (data.startCode) {
-            window.open(url + '?start=' + data.startCode + '&projectname=' + (projectname || ''), '_blank', 'noopener')
+            const target = new URL(link, window.location.href)
+            target.searchParams.set('start', data.startCode)
+            target.searchParams.set('projectname', projectname || '')
+            window.open(target.href, '_blank', 'noopener')
           }
         })
         .catch(() => {})
@@ -83,8 +88,8 @@ function AgentNode({ id, status, url, projectname, projectId }) {
     }
 
     // 其他智能体:projectname 参数
-    const sep = url.includes('?') ? '&' : '?'
-    window.open(url + sep + 'projectname=' + (projectname || ''), '_blank', 'noopener')
+    const sep = link.includes('?') ? '&' : '?'
+    window.open(link + sep + 'projectname=' + (projectname || ''), '_blank', 'noopener')
   }
 
   return (

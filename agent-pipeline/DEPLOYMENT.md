@@ -20,52 +20,59 @@
 |---|---|
 | 版本 | `20260709-134226-f86a6197` |
 | 容器名 | `agent-pipeline-20260709-134226-f86a6197` |
-| 线上地址 | http://220.154.5.91:18002/ |
+| 访问地址 | `XIAN630_SITE_ORIGIN:18002/` |
 | 备份 | `/opt/xian630/backups/20260709-134449-agent-pipeline-replace-sf-portal-pipeline/` |
 
 ## 部署步骤
 
+部署前设置 `XIAN630_SSH_TARGET`（如 `root@主机`）和 `XIAN630_SITE_ORIGIN`（浏览器访问的协议和主机，省略端口）。
+
+在宿主机 `/opt/xian630/runtime/agent-pipeline.env` 保留服务间环境配置。`INTERFACE_AGENT_URL` 供后端调用，`INTERFACE_AGENT_INTERNAL_TOKEN` 沿用已有共享密钥。`INTERFACE_AGENT_PUBLIC_URL` 是浏览器跳转地址，同机下默认使用站点主机的 18020 端口。门户或广场跨主机时，构建可传 `VITE_FACTORY_PORTAL_URL` 和 `VITE_AGENT_SQUARE_URL`。
+
 ```bash
 # 1. 设置版本号
 VERSION="$(date +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD)"
+INTERFACE_AGENT_PUBLIC_URL="${INTERFACE_AGENT_PUBLIC_URL:-${XIAN630_SITE_ORIGIN%/}:18020/}"
 
 # 2. 上传源码到线上临时目录
 rsync -avz \
   --exclude node_modules --exclude dist --exclude .env --exclude '*.bak*' \
   --exclude .git --exclude coverage \
   -e "ssh" \
-  ./agent-pipeline/ root@220.154.5.91:/tmp/ap-build-$VERSION/
+  ./agent-pipeline/ "${XIAN630_SSH_TARGET}:/tmp/ap-build-$VERSION/"
 
 # 3. 在线上构建镜像（多阶段：先 build 前端，再打 runtime）
-ssh root@220.154.5.91 \
+ssh "${XIAN630_SSH_TARGET}" \
   "podman build -t localhost/agent-pipeline:$VERSION /tmp/ap-build-$VERSION/"
 
 # 4. 备份当前容器
-ssh root@220.154.5.91 << 'EOF'
+ssh "${XIAN630_SSH_TARGET}" << 'EOF'
 BACKUP_DIR="/opt/xian630/backups/$(date +%Y%m%d-%H%M%S)-agent-pipeline"
 mkdir -p "$BACKUP_DIR"
 podman inspect $(podman ps --format '{{.Names}}' | grep agent-pipeline) > "$BACKUP_DIR/container-inspect.json" 2>/dev/null || true
 EOF
 
 # 5. 停止旧容器
-ssh root@220.154.5.91 "podman stop agent-pipeline-<old-version> && podman rm agent-pipeline-<old-version>"
+ssh "${XIAN630_SSH_TARGET}" "podman stop agent-pipeline-<old-version> && podman rm agent-pipeline-<old-version>"
 
 # 6. 启动新容器
-ssh root@220.154.5.91 << EOF
+ssh "${XIAN630_SSH_TARGET}" << EOF
 podman run -d \
   --name "agent-pipeline-$VERSION" \
   --restart unless-stopped \
   -p 18002:3000 \
+  --env-file /opt/xian630/runtime/agent-pipeline.env \
+  -e INTERFACE_AGENT_PUBLIC_URL="$INTERFACE_AGENT_PUBLIC_URL" \
   "localhost/agent-pipeline:$VERSION"
 EOF
 
 # 7. 验证
-curl -s http://220.154.5.91:18002/api/stages
-curl -s http://220.154.5.91:18002/api/projects
-curl -s http://220.154.5.91:18002/
+curl -s "${XIAN630_SITE_ORIGIN%/}:18002/api/stages"
+curl -s "${XIAN630_SITE_ORIGIN%/}:18002/api/projects"
+curl -s "${XIAN630_SITE_ORIGIN%/}:18002/"
 
 # 8. 清理
-ssh root@220.154.5.91 "rm -rf /tmp/ap-build-$VERSION"
+ssh "${XIAN630_SSH_TARGET}" "rm -rf /tmp/ap-build-$VERSION"
 ```
 
 ## 回滚
@@ -77,6 +84,8 @@ podman run -d \
   --name "agent-pipeline-<old-version>" \
   --restart unless-stopped \
   -p 18002:3000 \
+  --env-file /opt/xian630/runtime/agent-pipeline.env \
+  -e INTERFACE_AGENT_PUBLIC_URL="$INTERFACE_AGENT_PUBLIC_URL" \
   "localhost/agent-pipeline:<old-version>"
 ```
 
