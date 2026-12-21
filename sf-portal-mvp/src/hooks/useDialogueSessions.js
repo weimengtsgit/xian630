@@ -17,6 +17,7 @@ import {
   resetWorkTraceState,
 } from './workTraceState'
 import { initialTaskThinkingState, applyTaskThinkingEvent, resetTaskThinkingState } from './taskThinkingState'
+import { createDialogueRequests, matchDialogueCreation } from './dialogueRequests'
 import { selectFocusTask } from './focusTask'
 
 // dialogue.* + wrapped clarification.* event types drive a TARGETED refresh keyed
@@ -122,25 +123,13 @@ export function useDialogueSessions() {
   useEffect(() => {
     pendingTurnRef.current = pendingTurn
   }, [pendingTurn])
-  // selectedDialogueIdRef mirrors state.selectedDialogueId so the loadView
-  // closure (a stable useCallback([]) that cannot read `state` without a stale
-  // closure) can distinguish a real dialogue SWITCH (reset the trace stream)
-  // from a same-dialogue refresh.
-  const selectedDialogueIdRef = useRef(null)
-  useEffect(() => {
-    selectedDialogueIdRef.current = state.selectedDialogueId
-    // A dialogue is now selected (via dialogue.created or loadView) — disarm the
-    // pending-new-dialogue flag so a later unrelated dialogue.created cannot
-    // hijack selection.
-    if (state.selectedDialogueId) pendingNewDialogueRef.current = false
-  }, [state.selectedDialogueId])
-  // pendingNewDialogueRef is set true the instant send dispatches createDialogue
-  // for a brand-new dialogue, and consumed when the dialogue.created event
-  // arrives (which is published BEFORE routing streams). It lets the SSE
-  // callback select the new dialogue in time for its routing/clarification
-  // streaming (analysis + thinking) to fold live — otherwise selectedDialogueId
-  // is only set after createDialogue returns and the routing stream is dropped.
-  const pendingNewDialogueRef = useRef(false)
+  // Only explicit user navigation invalidates a pending create/initial selection.
+  const navigationRef = useRef(0)
+  const editingRef = useRef(false)
+  const keepInitialDraft = useCallback(() => { editingRef.current = true }, [])
+  const listVersionRef = useRef(0)
+  // 仅匹配本页发出的创建请求，避免把其他页面的新会话当成本页会话。
+  const pendingNewDialogueRef = useRef(null)
 
   // Rebuild the timeline whenever the persisted view OR the optimistic user
   // message changes (D5). The builder prepends the optimistic message (with a
@@ -162,105 +151,60 @@ export function useDialogueSessions() {
       : prev))
   }, [state.view, optimisticUserMessage, state.liveAnalysis, state.liveThinking, clarificationSeqKey, taskThinkingSeqKey, pendingTurn, jobStepBlocks]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // refreshSessions fetches the composed list (each entry is a full DialogueView).
-  // It does NOT refetch on every streaming delta — only on mount, after a mutating
-  // action, or when a background event arrives for an unselected dialogue that the
-  // user may later open. The list is cheap (server composes ≤50 views).
+  // Navigation accepts both compact rows and full views from older servers.
   const refreshSessions = useCallback(async () => {
+    const version = ++listVersionRef.current
     const data = await factoryApi.listDialogues()
     const sessions = Array.isArray(data) ? data : data.sessions || []
-    if (mountedRef.current) {
+    if (mountedRef.current && version === listVersionRef.current) {
       setState(prev => ({ ...prev, sessions }))
     }
     return sessions
   }, [])
 
-  // loadView fetches ONE composed view and derives the timeline + open questions
-  // from it. This is the targeted-refresh path: called on select, after every
-  // mutating action, and when needsRefresh flags the selected dialogue.
-  const loadView = useCallback(async id => {
-    if (!id) {
-      setState(prev => ({
-        ...initialDialogueState(),
-        sessions: prev.sessions,
-        selectedDialogueId: null,
-        view: null,
-      }))
-      setWorkTrace(initialWorkTraceState())
-      setPendingTurn(null)
-      return null
-    }
-    const view = await factoryApi.getDialogue(id)
-    if (mountedRef.current) {
-      // A successful view load reconciles any optimistic user message: the
-      // persisted message is authoritative, so clear the transient entry. (The
-      // timeline builder also dedupes by content, but clearing here keeps state
-      // clean and rolls back a stale optimistic message from a prior turn.)
-      setOptimisticUserMessage(null)
-      setState(prev => ({
-        ...prev,
-        selectedDialogueId: id,
-        view,
-        timeline: buildDialogueTimeline(view, null, null, null, workTrace.items, pendingTurnRef.current, jobStepBlocks, taskThinking.items),
-        questions: openQuestionsForView(view),
-        requirement: view.child ? (view.child.requirement || null) : null,
-        needsRefresh: null,
-        // D6 fold-on-completion: a successful view load reconciles the persisted
-        // analysis (rendered FOLDED) as authoritative, so clear the transient
-        // streaming live items. They re-fold from the next delta/trace.
-        liveAnalysis: null,
-        liveThinking: null,
-      }))
-      // Switching the selected dialogue resets the trace stream (Constraint #10):
-      // the per-dialogue SSE effect re-subscribes and re-hydrates from scratch.
-      // Compare against the ref: loadView is a stable useCallback, so `state`
-      // would be a stale closure here, and `prev` is only the setState-updater
-      // parameter (out of scope outside that arrow).
-      if (selectedDialogueIdRef.current !== id) {
-        setWorkTrace(resetWorkTraceState(id))
-        setTaskThinking(resetTaskThinkingState(id))
-        setPendingTurn(null)
-      }
-    }
-    return view
-  }, [])
+  const [requests] = useState(() => createDialogueRequests(factoryApi.getDialogue, (view, id) => {
+    if (!mountedRef.current) return
+    setOptimisticUserMessage(null)
+    setState(prev => prev.selectedDialogueId !== id ? prev : {
+      ...prev,
+      view,
+      questions: openQuestionsForView(view),
+      requirement: view.child?.requirement || null,
+      liveAnalysis: null,
+      liveThinking: null,
+    })
+    // The timeline effect above projects this view with the latest traces and job state.
+  }))
+
+  const loadView = useCallback((id, changed = true) => requests.read(id, changed), [requests])
 
   const selectDialogue = useCallback(async id => {
-    if (!id) {
+    navigationRef.current++
+    pendingNewDialogueRef.current = null
+    setError(null)
+    if (!id || requests.target !== id) {
+      requests.select(id || null)
+      setPendingTurn(null)
+      setOptimisticUserMessage(null)
       setState(prev => ({
         ...initialDialogueState(),
         sessions: prev.sessions,
-        selectedDialogueId: null,
-        view: null,
+        dialogueActivity: prev.dialogueActivity,
+        selectedDialogueId: id || null,
       }))
-      return null
     }
-    setError(null)
     try {
-      return await loadView(id)
+      return await loadView(id, false)
     } catch (err) {
       if (mountedRef.current) setError(err.message || String(err))
-      throw err
+      return null
     }
-  }, [loadView])
+  }, [loadView, requests])
 
-  const newDialogue = useCallback(() => {
-    setError(null)
-    setState(prev => ({
-      ...initialDialogueState(),
-      sessions: prev.sessions,
-      selectedDialogueId: null,
-      view: null,
-    }))
-  }, [])
+  const newDialogue = useCallback(() => selectDialogue(null), [selectDialogue])
 
-  // send routes a new user turn. When no dialogue is selected (or the selected one
-  // is terminal) it CREATES a dialogue with the prompt; otherwise it appends a
-  // routed message (pre-lock re-routing). On a CONTINUING (route-locked) session
-  // the backend returns a 202 ack {dialogueId, turnId, acceptedAt} instead of a
-  // composed view — we surface it as a pending turn and let the trace stream
-  // drive the follow-up refresh.
   const send = useCallback(async (content, options = {}) => {
+    const navigation = navigationRef.current
     const prompt = String(content || '').trim()
     if (!prompt || submitting) return null
     setSubmitting(true)
@@ -275,6 +219,7 @@ export function useDialogueSessions() {
     try {
       let view
       let ack = null
+      let creating = false
       const sess = state.view && state.view.session
       // A locked business-agent drafting dialogue has no free-text /messages path
       // (it 409s). Route its refinement — including the 重新描述 action — to the
@@ -286,8 +231,9 @@ export function useDialogueSessions() {
         // (dialogue.created is published before the route deltas). Arm the flag
         // so the SSE callback selects the new dialogue the moment dialogue.created
         // arrives, letting the routing analysis + thinking fold live. The flag is
-        // cleared when selectedDialogueId becomes set (effect below) or on error.
-        pendingNewDialogueRef.current = true
+        // cleared on the create event, response, navigation or failure.
+        creating = true
+        pendingNewDialogueRef.current = optimisticId
         // First-message attachments: when no dialogue exists yet the composer
         // stages files locally (status 'local', no attachment.id). Thread those
         // File objects into createDialogue so the backend multipart-creates the
@@ -297,7 +243,7 @@ export function useDialogueSessions() {
         const localFiles = Array.isArray(options.pendingAttachments)
           ? options.pendingAttachments.map(item => item && item.file).filter(Boolean)
           : []
-        view = await factoryApi.createDialogue({ initialPrompt: prompt, files: localFiles })
+        view = await factoryApi.createDialogue({ initialPrompt: prompt, files: localFiles, clientRequestId: optimisticId })
       } else {
         const result = await factoryApi.sendDialogueMessage(state.view.session.id, prompt, { attachmentIds: options.attachmentIds })
         // 202 ack (continuing session): result carries {dialogueId, turnId, acceptedAt}
@@ -312,8 +258,14 @@ export function useDialogueSessions() {
       // without awaiting before loadView so the workbench renders the persisted
       // turn immediately; the list updates on its own.
       if (mountedRef.current) refreshSessions().catch(() => {})
+      if (!mountedRef.current || navigation !== navigationRef.current) return view || ack
       if (view) {
-        await loadView(view.session.id)
+        if (creating) {
+          pendingNewDialogueRef.current = null
+          requests.select(view.session.id)
+          setState(prev => ({ ...prev, selectedDialogueId: view.session.id }))
+        }
+        await loadView(view.session.id, !creating)
       } else if (ack && sess) {
         // Async turn: record the pending turn so the workbench renders a
         // cancel-current-turn control and the trace stream drives progress. We
@@ -326,16 +278,16 @@ export function useDialogueSessions() {
     } catch (err) {
       // Rollback: the optimistic message had no persisted counterpart, so drop it
       // and surface the error.
-      if (mountedRef.current) {
+      if (mountedRef.current && navigation === navigationRef.current) {
         setOptimisticUserMessage(null)
         setError(err.message || String(err))
       }
-      pendingNewDialogueRef.current = false
+      if (pendingNewDialogueRef.current === optimisticId) pendingNewDialogueRef.current = null
       throw err
     } finally {
       if (mountedRef.current) setSubmitting(false)
     }
-  }, [loadView, refreshSessions, state.view, submitting])
+  }, [loadView, refreshSessions, requests, state.view, submitting])
 
   // selectRoute locks the route into one of the three outcomes.
   const selectRoute = useCallback(async (intent, extra = {}) => {
@@ -344,7 +296,7 @@ export function useDialogueSessions() {
     setError(null)
     try {
       const view = await factoryApi.selectDialogueRoute(state.view.session.id, { intent, ...extra })
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(view.session.id)
       return view
     } catch (err) {
@@ -363,7 +315,7 @@ export function useDialogueSessions() {
     setError(null)
     try {
       const view = await factoryApi.openDialogueApplication(state.view.session.id, applicationId)
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(view.session.id)
       return view
     } catch (err) {
@@ -404,7 +356,7 @@ export function useDialogueSessions() {
       } else {
         view = await factoryApi.answerDialogueClarificationBatch(sess.id, answers)
       }
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(view.session.id)
       return view
     } catch (err) {
@@ -451,7 +403,7 @@ export function useDialogueSessions() {
       } else {
         view = await factoryApi.confirmDialogueClarification(state.view.session.id, options)
       }
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(view.session.id)
       return view
     } catch (err) {
@@ -464,6 +416,7 @@ export function useDialogueSessions() {
 
   const retry = useCallback(async () => {
     if (!state.view || submitting) return null
+    const navigation = navigationRef.current
     setSubmitting(true)
     setError(null)
     try {
@@ -476,8 +429,6 @@ export function useDialogueSessions() {
       // 任务抽屉的"重试当前阶段"语义不一致。
       if (seededJob && seededJob.status === 'failed') {
         await factoryApi.retryCurrentStep(seededJob.id)
-        await refreshSessions()
-        view = await loadView(sess.id)
       } else if (child && child.status === 'failed') {
         view = await factoryApi.retryDialogueRound(sess.id)
       } else {
@@ -485,11 +436,13 @@ export function useDialogueSessions() {
         // 提示，而不是悄悄创建一条新会话并让用户误以为原会话已被重试。
         throw new Error('当前失败阶段暂不支持重试；请在左侧新建会话后重新提交需求')
       }
-      if (view && view.session) await loadView(view.session.id)
+      if (mountedRef.current) refreshSessions().catch(() => {})
+      if (mountedRef.current && navigation === navigationRef.current) {
+        return await loadView(sess.id) ?? view
+      }
       return view
     } catch (err) {
-      if (mountedRef.current) setError(err.message || String(err))
-      pendingNewDialogueRef.current = false
+      if (mountedRef.current && navigation === navigationRef.current) setError(err.message || String(err))
       throw err
     } finally {
       if (mountedRef.current) setSubmitting(false)
@@ -502,7 +455,7 @@ export function useDialogueSessions() {
     setError(null)
     try {
       const view = await factoryApi.abandonDialogueClarification(state.view.session.id)
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(view.session.id)
       return view
     } catch (err) {
@@ -520,15 +473,8 @@ export function useDialogueSessions() {
     setError(null)
     try {
       await factoryApi.deleteDialogue(dialogueId)
-      const sessions = await refreshSessions()
-      if (mountedRef.current && state.selectedDialogueId === dialogueId) {
-        setState(prev => ({
-          ...initialDialogueState(),
-          sessions,
-          selectedDialogueId: null,
-          view: null,
-        }))
-      }
+      if (mountedRef.current && requests.target === dialogueId) newDialogue()
+      await refreshSessions()
       return true
     } catch (err) {
       if (mountedRef.current) setError(err.message || String(err))
@@ -536,7 +482,7 @@ export function useDialogueSessions() {
     } finally {
       if (mountedRef.current) setDeletingDialogueId(null)
     }
-  }, [deletingDialogueId, refreshSessions, state.selectedDialogueId])
+  }, [deletingDialogueId, newDialogue, refreshSessions, requests])
 
   // ---- continuous-workbench actions (Task 7) ------------------------------
   // cancelTurn cancels the currently-processing turn (the 202 ack's turnId) of
@@ -555,7 +501,7 @@ export function useDialogueSessions() {
       }
       await factoryApi.cancelDialogueTurn(dialogueId, turnId)
       if (mountedRef.current) setPendingTurn(null)
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(dialogueId)
       return true
     } catch (err) {
@@ -593,7 +539,7 @@ export function useDialogueSessions() {
     setError(null)
     try {
       const result = await factoryApi.confirmDialogueChange(sess.id)
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(sess.id)
       return result
     } catch (err) {
@@ -615,7 +561,7 @@ export function useDialogueSessions() {
     setError(null)
     try {
       await factoryApi.archiveDialogue(sess.id)
-      await refreshSessions()
+      refreshSessions().catch(() => {})
       await loadView(sess.id)
       return true
     } catch (err) {
@@ -701,28 +647,30 @@ export function useDialogueSessions() {
     setState(prev => foldTraceIntoLiveAnalysis(prev, stepLive))
   }, [workTrace, state.selectedDialogueId]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Mount: hydrate the list and auto-select the most recent dialogue. Subscribe to
-  // dialogue.* events. Targeted refresh: a content event for the selected dialogue
-  // sets needsRefresh, which we drain by refetching ONE view (debounced via rAF so
-  // a burst of streaming deltas coalesces into a single getDialogue call).
+  // Consume one non-streaming invalidation per frame. Do not start network
+  // requests inside a state updater; React may replay those updaters.
+  useEffect(() => {
+    const id = state.needsRefresh
+    if (!id || id !== state.selectedDialogueId) return
+    const frame = requestAnimationFrame(() => {
+      setState(prev => prev.needsRefresh === id ? { ...prev, needsRefresh: null } : prev)
+      loadView(id).catch(err => {
+        if (mountedRef.current && requests.target === id) setError(err.message || String(err))
+      })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [state.needsRefresh, state.selectedDialogueId, loadView, requests])
+
   useEffect(() => {
     mountedRef.current = true
+    let disposed = false
+    const navigation = navigationRef.current
     refreshSessions().then(sessions => {
-      if (sessions[0] && sessions[0].session) selectDialogue(sessions[0].session.id).catch(() => {})
+      if (disposed || editingRef.current || navigation !== navigationRef.current || pendingNewDialogueRef.current || requests.target) return
+      if (sessions[0]?.session) selectDialogue(sessions[0].session.id)
     }).catch(err => {
-      if (mountedRef.current) setError(err.message || String(err))
+      if (!disposed && navigation === navigationRef.current) setError(err.message || String(err))
     })
-    let rafId = null
-    const drainRefresh = () => {
-      rafId = null
-      setState(prev => {
-        if (!prev.needsRefresh || prev.needsRefresh !== prev.selectedDialogueId) return prev
-        loadView(prev.needsRefresh).catch(err => {
-          if (mountedRef.current) setError(err.message || String(err))
-        })
-        return prev
-      })
-    }
     const unsubscribe = subscribeFactoryEvents((type, raw) => {
       if (!mountedRef.current) return
       const isDialogue = DIALOGUE_TYPES.has(type)
@@ -740,57 +688,63 @@ export function useDialogueSessions() {
       // the streaming analysis + thinking fold live beneath the user's input
       // (otherwise selectedDialogueId is only set after createDialogue returns
       // and the routing stream is dropped).
-      const pendingNewId = type === 'dialogue.created' && pendingNewDialogueRef.current
-        ? (ev.dialogue_id || (ev.data && ev.data.dialogue_id))
+      const pendingNewId = type === 'dialogue.created'
+        ? matchDialogueCreation(pendingNewDialogueRef.current, ev)
         : null
+      if (pendingNewId) {
+        pendingNewDialogueRef.current = null
+        requests.select(pendingNewId)
+      }
+      const deletedId = ev.dialogue_id || ev.dialogueId || ev.data?.dialogue_id
+      if (type === 'dialogue.deleted' && deletedId && requests.target === deletedId) newDialogue()
       setState(prev => {
         let next = prev
         if (pendingNewId && next.selectedDialogueId !== pendingNewId) {
           next = { ...next, selectedDialogueId: pendingNewId }
         }
         next = applyDialogueEvent(next, type, ev)
-        // If the event flagged a targeted refresh for the selected dialogue,
-        // schedule a coalesced drain (rAF) instead of refetching per delta.
-        if (next.needsRefresh && next.needsRefresh === next.selectedDialogueId && rafId == null) {
-          rafId = requestAnimationFrame(drainRefresh)
-        }
         return next
       })
       // A deleted or created dialogue changes the history list; refresh it cheaply.
       if (type === 'dialogue.deleted' || type === 'dialogue.created') {
         refreshSessions().catch(() => {})
       }
+    }, {
+      onReconnect: () => {
+        refreshSessions().catch(() => {})
+        if (requests.target) loadView(requests.target).catch(() => {})
+      },
     })
     return () => {
       mountedRef.current = false
-      if (rafId != null) cancelAnimationFrame(rafId)
+      disposed = true
+      requests.select(null)
       unsubscribe()
     }
-  }, [loadView, refreshSessions, selectDialogue])
+  }, [loadView, newDialogue, refreshSessions, requests, selectDialogue])
 
   const session = state.view && state.view.session
   const locked = lockedFromView(state.view)
+  // Only the currently selected job can trigger this refresh.
+  const refreshSelectedView = useCallback(id => {
+    if (!id || id !== requests.target) return
+    loadView(id).catch(err => {
+      if (mountedRef.current && requests.target === id) setError(err.message || String(err))
+    })
+  }, [loadView, requests])
+
   // Focus task for the SELECTED dialogue (Constraint #10 — switching a history
   // session syncs its focus task). Memoized cheaply over the job list + dialogue.
   // No selected session (e.g. just clicked "新建会话") ⇒ no focus task, so the
   // task panel shows its empty placeholder instead of the cross-session fallback
   // (which would otherwise surface the previous session's task in a workbench
   // whose conversation has already been cleared).
-  // Prototype dock reactivity: the dock reads view.workbenchArtifacts, which is
-  // populated by the server on getDialogue. When useJobs receives step.updated /
-  // artifact.created SSE it refreshes jobs.artifacts but NOT the dialogue view —
-  // so an interface_preview artifact projected by a waiting_user step is invisible
-  // until the next dialogue.* event or page reload. This stable callback lets
-  // App.jsx bridge the gap by re-fetching the view after jobs.artifacts changes.
-  const refreshSelectedView = useCallback(() => {
-    const id = selectedDialogueIdRef.current
-    if (id) loadView(id)
-  }, [loadView])
-
   const focusTask = state.view ? selectFocusTask(jobsForFocus, state.selectedDialogueId) : null
 
   return {
     ...state,
+    keepInitialDraft,
+    loadingDialogue: !!state.selectedDialogueId && !state.view && !optimisticUserMessage,
     session,
     view: state.view,
     locked,

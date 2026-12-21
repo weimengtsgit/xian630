@@ -1,16 +1,53 @@
 // See src/api/client.js: `??` keeps an empty build-time value (same-origin /api
 // via the edge proxy) and falls back to the local factory address only in dev.
-const API_BASE_URL = import.meta.env.VITE_FACTORY_API_BASE_URL ?? 'http://127.0.0.1:8787'
+const API_BASE_URL = import.meta.env?.VITE_FACTORY_API_BASE_URL ?? 'http://127.0.0.1:8787'
 
-// subscribeFactoryEvents(onEvent, { onError } = {})
-//
-// Backward compatible: the second argument is optional, so existing callers
-// that pass only `onEvent` (useJobs, useApplications, useClarification) keep
-// working unchanged. The optional `onError` is invoked when the EventSource
-// reports a connection error (onerror with no open connection) so subscribers
-// can schedule a resync — see useJobs gap-resync.
-export function subscribeFactoryEvents(onEvent, { onError } = {}) {
+// One connection per page. Each call owns its own registration, including
+// when two components pass the same callback.
+let factorySource = null
+const subscribers = new Set()
+const factoryReconnectInitialMs = 1000
+let factoryReconnectDelay = factoryReconnectInitialMs
+let factoryReconnectTimer = null
+
+// The global hub assigns one seq across ALL event types. Include events that
+// otherwise have no global consumer, so useJobs sees real gaps only. Keep
+// detailed trace and thinking data on the dialogue-specific streams below.
+const sequenceOnly = new Set([
+  'clarification.message.thinking',
+  'clarification.consolidation.updated',
+  'dialogue.work_trace',
+  'task.thinking.appended',
+  'agent.deleted',
+  'dialogue.archived',
+  'dialogue.change.confirmed',
+  'dialogue.task.running',
+])
+
+function notify(method, ...args) {
+  for (const subscription of [...subscribers]) {
+    if (!subscribers.has(subscription) || typeof subscription[method] !== 'function') continue
+    try {
+      subscription[method](...args)
+    } catch (error) {
+      // A broken listener cannot block the remaining components.
+      console.error('Factory event listener failed', error)
+    }
+  }
+}
+
+function scheduleFactoryReconnect() {
+  if (!subscribers.size || factoryReconnectTimer !== null) return
+  factoryReconnectTimer = setTimeout(() => {
+    factoryReconnectTimer = null
+    if (subscribers.size && !factorySource) factorySource = openFactoryEvents(true)
+  }, factoryReconnectDelay)
+  factoryReconnectDelay = Math.min(factoryReconnectDelay * 2, 15000)
+}
+
+function openFactoryEvents(reconnecting = false) {
   const source = new EventSource(`${API_BASE_URL}/api/events`)
+  let interrupted = reconnecting
   const types = [
     'app.updated',
     'app.deleted',
@@ -67,20 +104,55 @@ export function subscribeFactoryEvents(onEvent, { onError } = {}) {
     'dialogue.change.proposed',
     'dialogue.forked',
   ]
-  types.forEach(type => {
+  for (const type of [...types, ...sequenceOnly]) {
     source.addEventListener(type, event => {
-      onEvent(type, JSON.parse(event.data))
-    })
-  })
-  if (typeof onError === 'function') {
-    source.addEventListener('error', err => {
-      // EventSource auto-reconnects; onError lets the caller schedule a
-      // debounced snapshot resync to cover any records missed while the
-      // connection was down.
-      onError(err)
+      if (source !== factorySource) return
+      let envelope
+      try {
+        envelope = JSON.parse(event.data)
+      } catch (error) {
+        notify('onError', error)
+        return
+      }
+      if (sequenceOnly.has(type)) {
+        if (envelope?.seq == null) return
+        envelope = { seq: envelope.seq }
+      }
+      notify('onEvent', type, envelope)
     })
   }
-  return () => source.close()
+  source.addEventListener('open', () => {
+    if (source !== factorySource) return
+    factoryReconnectDelay = factoryReconnectInitialMs
+    if (interrupted) notify('onReconnect')
+    interrupted = false
+  })
+  source.addEventListener('error', error => {
+    if (source !== factorySource) return
+    interrupted = true
+    // 断线由浏览器自动重连，彻底关闭后则为仍挂载的订阅者退避重建连接。
+    if (source.readyState === EventSource.CLOSED) {
+      factorySource = null
+      scheduleFactoryReconnect()
+    }
+    notify('onError', error)
+  })
+  return source
+}
+
+export function subscribeFactoryEvents(onEvent, { onError, onReconnect } = {}) {
+  const subscription = { onEvent, onError, onReconnect }
+  subscribers.add(subscription)
+  if (!factorySource && factoryReconnectTimer === null) factorySource = openFactoryEvents()
+  return () => {
+    if (!subscribers.delete(subscription) || subscribers.size > 0) return
+    if (factoryReconnectTimer !== null) clearTimeout(factoryReconnectTimer)
+    factoryReconnectTimer = null
+    factoryReconnectDelay = factoryReconnectInitialMs
+    const source = factorySource
+    factorySource = null
+    source?.close()
+  }
 }
 
 // The SSE event type the backend emits for a work-trace row (see

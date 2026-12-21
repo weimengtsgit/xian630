@@ -43,6 +43,8 @@ services:
       dockerfile: deploy/Dockerfile.portal
       args:
         VITE_FACTORY_API_BASE_URL: ""
+        VITE_AGENT_SQUARE_URL: ${VITE_AGENT_SQUARE_URL:-}
+        VITE_AGENT_PIPELINE_URL: ${VITE_AGENT_PIPELINE_URL:-}
     image: sf-portal:feat-0622
     ports:
       - "${PORTAL_PORT:-80}:80"

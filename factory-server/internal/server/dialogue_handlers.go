@@ -41,7 +41,8 @@ import (
 // ---- request/response bodies ---------------------------------------------
 
 type createDialogueBody struct {
-	Prompt string `json:"prompt"`
+	Prompt          string `json:"prompt"`
+	ClientRequestID string `json:"clientRequestId,omitempty"`
 }
 
 type addDialogueMessageBody struct {
@@ -879,6 +880,7 @@ var errDialogueNotFound = errors.New("dialogue not found")
 // linked to that first message as DialogueAttachmentRef rows.
 func (s *Server) createDialogue(w http.ResponseWriter, r *http.Request) {
 	var prompt string
+	var clientRequestID string
 	var firstMessageAttachments []string
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 		// First-message multipart submission. Parse the form under the same 10MiB
@@ -888,6 +890,7 @@ func (s *Server) createDialogue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prompt = strings.TrimSpace(r.FormValue("prompt"))
+		clientRequestID = r.FormValue("clientRequestId")
 		if prompt == "" {
 			writeError(w, http.StatusBadRequest, "missing prompt")
 			return
@@ -903,6 +906,7 @@ func (s *Server) createDialogue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prompt = body.Prompt
+		clientRequestID = body.ClientRequestID
 	}
 	ctx := r.Context()
 	now := time.Now()
@@ -966,7 +970,14 @@ func (s *Server) createDialogue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.publishDialogueSimple("dialogue.created", id, dlg)
+	// 仅用请求标识匹配创建者的页面，兼容旧客户端且不持久化。
+	if len(clientRequestID) > 128 {
+		clientRequestID = ""
+	}
+	s.publishDialogueSimple("dialogue.created", id, struct {
+		model.DialogueSession
+		ClientRequestID string `json:"clientRequestId,omitempty"`
+	}{dlg, clientRequestID})
 
 	s.runAsync(func(asyncCtx context.Context) {
 		s.runDialogueRouting(asyncCtx, id, prompt)
@@ -1019,9 +1030,51 @@ func (s *Server) runDialogueRouting(ctx context.Context, id, userMessage string)
 	s.publishDialogueSimple("dialogue.intent.updated", id, route.public())
 }
 
+// listDialogueSummaries projects the fields used by SessionNav without loading
+// message history, raw route drafts, or task plans for every session.
+func (s *Server) listDialogueSummaries(w http.ResponseWriter, r *http.Request, limit int) {
+	rows, err := s.store.ListDialogueSummaries(r.Context(), limit)
+	if err != nil {
+		if !clientGone(r) {
+			writeError(w, http.StatusInternalServerError, "list dialogue summaries")
+		}
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, d := range rows {
+		entry := map[string]any{"session": map[string]any{
+			"id": d.ID, "initial_prompt": d.InitialPrompt, "status": d.Status,
+			"created_at": d.CreatedAt, "updated_at": d.UpdatedAt,
+		}}
+		if d.RequirementJSON != nil {
+			var req struct {
+				AppType      string `json:"appType"`
+				CoreScenario string `json:"coreScenario"`
+			}
+			_ = json.Unmarshal([]byte(*d.RequirementJSON), &req)
+			entry["child"] = map[string]any{"requirement": req}
+		}
+		if d.ApplicationName != nil {
+			entry["resolvedApplication"] = map[string]string{"name": *d.ApplicationName}
+		}
+		if d.AgentName != nil {
+			entry["createdAgent"] = map[string]string{"name": *d.AgentName}
+		}
+		if d.JobName != nil {
+			entry["seededJob"] = map[string]string{"app_name": *d.JobName}
+		}
+		out = append(out, entry)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // listDialogues handles GET /api/dialogues.
 func (s *Server) listDialogues(w http.ResponseWriter, r *http.Request) {
 	limit := 50
+	if r.URL.Query().Get("view") == "summary" {
+		s.listDialogueSummaries(w, r, limit)
+		return
+	}
 	sessions, err := s.store.ListDialogueSessions(r.Context(), limit)
 	if err != nil {
 		if clientGone(r) {
