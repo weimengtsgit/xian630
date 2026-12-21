@@ -1898,6 +1898,143 @@ func assertNoRedactedFields(t *testing.T, label, body string) {
 
 // --- list + delete ---
 
+func TestListDialogueSummaries(t *testing.T) {
+	_, r, st := newDialogueTestServer(t, &fakeDialogueRunner{})
+	const path = "/api/dialogues?view=summary"
+	ctx := context.Background()
+	now := time.UnixMilli(1750000000000)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := doJSON(t, r, http.MethodGet, path, nil); strings.TrimSpace(got.Body.String()) != "[]" {
+		t.Fatalf("empty summary list: %s", got.Body)
+	}
+	must(st.CreateAgent(ctx, model.Agent{ID: "agent1", Key: "demo", Name: "助手", Prompt: "PRIVATE"}))
+	must(st.CreateJob(ctx, model.Job{ID: "job1", AppName: "地图", UserPrompt: "PRIVATE", Status: "completed"}))
+	must(st.CreateClarificationSession(ctx, model.ClarificationSession{
+		ID: "child1", CreatedJobID: "job1", RequirementJSON: `{"appType":"看板","coreScenario":"定位","description":"PRIVATE"}`,
+	}))
+	must(st.CreateDialogueSession(ctx, model.DialogueSession{
+		ID: "a", InitialPrompt: "旧会话", Status: "resolved", ResolvedApplicationID: "app-aircraft-carrier-track",
+		CreatedAt: now, UpdatedAt: now.Add(time.Hour),
+	}))
+	must(st.CreateDialogueSession(ctx, model.DialogueSession{
+		ID: "b", InitialPrompt: "助手会话", Status: "active", CreatedAgentID: "agent1", CreatedAt: now, UpdatedAt: now,
+	}))
+	must(st.CreateDialogueSession(ctx, model.DialogueSession{
+		ID: "c", InitialPrompt: "最新会话", Status: "task_running", Intent: model.DialogueIntentApplicationGeneration,
+		ClarificationSessionID: "child1", DraftJSON: `{"internalBlueprintSlug":"PRIVATE"}`,
+		CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+	}))
+	must(st.AppendDialogueMessage(ctx, model.DialogueMessage{ID: "m", DialogueID: "c", Content: "PRIVATE", CreatedAt: now}))
+
+	list := doJSON(t, r, http.MethodGet, path, nil)
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "PRIVATE") || strings.Contains(list.Body.String(), `"messages"`) {
+		t.Fatalf("expected lightweight summaries, got %d %s", list.Code, list.Body)
+	}
+	var views []dialogueView
+	must(json.NewDecoder(list.Body).Decode(&views))
+	if len(views) != 3 || views[0].Session.ID != "c" || views[1].Session.ID != "b" || views[2].Session.ID != "a" {
+		t.Fatal("expected created_at DESC, id DESC in summary")
+	}
+	byID := make(map[string]dialogueView, len(views))
+	for _, view := range views {
+		byID[view.Session.ID] = view
+	}
+	v, b, a := byID["c"], byID["b"], byID["a"]
+	if v.Session.InitialPrompt != "最新会话" || v.Session.Status != "task_running" || !v.Session.UpdatedAt.Equal(now.Add(time.Second)) ||
+		v.Child == nil || v.Child.Requirement.AppType != "看板" || v.Child.Requirement.CoreScenario != "定位" ||
+		v.SeededJob == nil || v.SeededJob.AppName != "地图" || b.CreatedAgent == nil || b.CreatedAgent.Name != "助手" ||
+		a.ResolvedApplication == nil || a.ResolvedApplication.Name != "航母轨迹分析" {
+		t.Fatal("missing navigation fields")
+	}
+	var full []dialogueView
+	must(json.NewDecoder(doJSON(t, r, http.MethodGet, "/api/dialogues", nil).Body).Decode(&full))
+	if len(full) != len(views) {
+		t.Fatalf("full list has %d entries, want %d", len(full), len(views))
+	}
+	for i, view := range full {
+		if view.Session.ID != views[i].Session.ID {
+			t.Fatalf("session %d: full list has %s, summary has %s", i, view.Session.ID, views[i].Session.ID)
+		}
+	}
+	for _, url := range []string{"/api/dialogues", "/api/dialogues/c"} {
+		if got := doJSON(t, r, http.MethodGet, url, nil); !strings.Contains(got.Body.String(), `"content":"PRIVATE"`) {
+			t.Fatalf("full response lost message at %s", url)
+		}
+	}
+	if got := doJSON(t, r, http.MethodDelete, "/api/dialogues/b", nil); got.Code != http.StatusOK {
+		t.Fatalf("delete: %d", got.Code)
+	}
+	must(json.NewDecoder(doJSON(t, r, http.MethodGet, path, nil).Body).Decode(&views))
+	if len(views) != 2 || views[0].Session.ID != "c" || views[1].Session.ID != "a" {
+		t.Fatal("unexpected summaries after deletion")
+	}
+}
+
+func TestCreateDialogueCorrelatesEvent(t *testing.T) {
+	srv, r, _ := newDialogueTestServer(t, &fakeDialogueRunner{})
+	events := srv.hub.Subscribe()
+	defer srv.hub.Unsubscribe(events)
+	expectCreated := func(resp *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		var view dialogueView
+		if resp.Code < 200 || resp.Code >= 300 || json.NewDecoder(resp.Body).Decode(&view) != nil || view.Session.ID == "" {
+			t.Fatalf("create dialogue failed: %d %s", resp.Code, resp.Body)
+		}
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if event.Type != "dialogue.created" {
+					continue
+				}
+				raw, err := json.Marshal(event.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload struct {
+					DialogueID string `json:"dialogue_id"`
+					Data       struct {
+						ID              string `json:"id"`
+						ClientRequestID string `json:"clientRequestId"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(raw, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.DialogueID != view.Session.ID || payload.Data.ID != view.Session.ID || payload.Data.ClientRequestID != want {
+					t.Fatalf("unexpected dialogue.created payload: %s", raw)
+				}
+				return
+			case <-timeout:
+				t.Fatal("missing dialogue.created event")
+			}
+		}
+	}
+	expectCreated(doJSON(t, r, http.MethodPost, "/api/dialogues", map[string]string{"prompt": "测试", "clientRequestId": "tab-a"}), "tab-a")
+	expectCreated(doJSON(t, r, http.MethodPost, "/api/dialogues", map[string]string{"prompt": "旧客户端"}), "")
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	if err := form.WriteField("prompt", "测试表单"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.WriteField("clientRequestId", "tab-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/dialogues", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	expectCreated(w, "tab-b")
+}
+
 func TestListAndDeleteDialogue(t *testing.T) {
 	_, r, _ := newDialogueTestServer(t, &fakeDialogueRunner{})
 

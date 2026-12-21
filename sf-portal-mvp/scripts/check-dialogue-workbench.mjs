@@ -606,7 +606,7 @@ assert.match(dialogueHookJs, /optimisticUserMessage/, 'send must reference optim
 // Extract ONLY the send function body so the refresh-ordering assertion does not
 // trip on the other mutating actions (selectRoute/openApp/...) which legitimately
 // await refreshSessions before loadView.
-const sendFnMatch = dialogueHookJs.match(/const send = useCallback\(async \(content, options = \{\}\) => \{[\s\S]*?\}, \[loadView, refreshSessions, state\.view, submitting\]\)/)
+const sendFnMatch = dialogueHookJs.match(/const send = useCallback\(async \(content, options = \{\}\) => \{[\s\S]*?\}, \[loadView, refreshSessions, requests, state\.view, submitting\]\)/)
 assert.ok(sendFnMatch, 'could not locate the send useCallback body for static checks')
 const sendBody = sendFnMatch[0]
 assert.ok(
@@ -644,6 +644,8 @@ const retryBody = retryFnMatch[0]
 assert.match(retryBody, /seededJob && seededJob\.status === 'failed'[\s\S]*?retryCurrentStep\(seededJob\.id\)/, 'failed seeded jobs must reuse retryCurrentStep on the same job')
 assert.match(retryBody, /child && child\.status === 'failed'[\s\S]*retryDialogueRound/, 'retry must call child clarification retry only when a failed child exists')
 assert.doesNotMatch(retryBody, /createDialogue\(/, 'retry must never create a new dialogue')
+
+assert.match(retryBody, /navigation === navigationRef\.current[\s\S]*loadView\(sess\.id\)/, 'retry completion refreshes only the original, still-selected dialogue')
 
 // ---- requirement term mapping (Item 2) --------------------------------------
 // The shared term map + text translator live in utils/formatLabels.js so the

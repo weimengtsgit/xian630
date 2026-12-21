@@ -80,22 +80,23 @@ function App() {
     dialogue.setJobStepBlocks(buildTaskBlocks(scopedTraceSteps, jobs.summary))
   }, [scopedTraceSteps, jobs.summary, dialogue.setJobStepBlocks])
 
-  // Prototype dock reactivity: when useJobs receives step.updated /
-  // artifact.created SSE it refreshes jobs.artifacts, but the dialogue view
-  // (view.workbenchArtifacts) is only refreshed on dialogue.* events. Bridge
-  // the gap so the cw-prototype-dock appears immediately when a design step
-  // transitions to waiting_user and projects an interface_preview artifact —
-  // without requiring a page refresh.
-  const initialArtifactsLoadedRef = useRef(false)
+  // Initial hydration is already covered by the dialogue GET. Only a later
+  // change to that job's artifacts/step status can invalidate its prototype dock.
+  const lastProjection = useRef(null)
   useEffect(() => {
-    if (!initialArtifactsLoadedRef.current) {
-      initialArtifactsLoadedRef.current = true
-      return
+    const previous = lastProjection.current
+    const current = jobs.projection
+    lastProjection.current = current
+    if (!current || current === previous || current.dialogueId !== dialogue.view?.session?.id) return
+    // A design step can finish between the initial dialogue and job snapshots.
+    const previewMissing = current.previewStep && !dialogue.view.workbenchArtifacts?.some(art =>
+      art.kind === 'interface_preview' && (art.stepId || art.step_id) === current.previewStep,
+    )
+    const sameJob = previous?.jobId === current.jobId
+    if (sameJob ? current.key !== previous.key : previewMissing) {
+      dialogue.refreshSelectedView(current.dialogueId)
     }
-    if (dialogue.selectedDialogueId && dialogue.refreshSelectedView) {
-      dialogue.refreshSelectedView()
-    }
-  }, [jobs.artifacts, dialogue.selectedDialogueId, dialogue.refreshSelectedView])
+  }, [jobs.projection, dialogue.view, dialogue.refreshSelectedView])
 
   const [selectedClarificationScope, setSelectedClarificationScope] = useState(null)
   const openClarifications = useMemo(() => {
@@ -223,7 +224,7 @@ function App() {
           <div className="wb-col wb-left">
             <SessionNav
               sessions={dialogue.sessions}
-              selectedId={dialogue.session && dialogue.session.id}
+              selectedId={dialogue.selectedDialogueId}
               collapsed={sessionNavCollapsed}
               onToggleCollapse={() => setSessionNavCollapsed(v => !v)}
               onNewSession={dialogue.newDialogue}
@@ -233,8 +234,9 @@ function App() {
             />
           </div>
 
-          <div className="wb-col wb-center">
+          <div className="wb-col wb-center" onFocusCapture={dialogue.keepInitialDraft}>
             <ConversationWorkbench
+              loadingDialogue={dialogue.loadingDialogue}
               session={dialogue.session}
               view={dialogue.view}
               timeline={dialogue.timeline}
@@ -367,7 +369,7 @@ function App() {
               applicationId: applicationProjectId,
               dialogueId: dialogue.session && dialogue.session.id,
               seededJob: view && view.seededJob ? view.seededJob : null,
-              onDraftApplied: () => dialogue.session && dialogue.selectDialogue(dialogue.session.id),
+              onDraftApplied: () => dialogue.refreshSelectedView(dialogue.session?.id),
             }}
           />
         </div>

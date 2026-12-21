@@ -34,7 +34,7 @@ import { AttachmentComposer } from './AttachmentComposer'
 import { AttachmentPreviewModal } from './AttachmentPreviewModal'
 import { ProjectDocumentPreviewModal } from './ProjectDocumentPreviewModal'
 import { InterfacePreviewModal } from './InterfacePreviewModal'
-import { useSessionAttachments } from '../hooks/useSessionAttachments'
+import { useDraftField, useSessionAttachments } from '../hooks/useSessionAttachments'
 import { buildWorkbenchOrchestrationView } from '../hooks/workbenchOrchestrationState'
 import { normalizePrototypeSummary } from '../hooks/prototypeState'
 import { resolveWorkbenchTitle, statusText, describeSessionError, isRequirementConfirmPending } from '../hooks/dialogueTimeline'
@@ -42,6 +42,7 @@ import { deriveCardAnalysisLog, deriveCardThinking } from '../hooks/cardStageCon
 import { STAGE_LABELS } from './StepCard'
 import { formatDataPolicy, formatAppType, translateAnalysisText } from '../utils/formatLabels'
 import { factoryApi, absoluteApiUrl } from '../api/client'
+import { agentSquareUrl } from '../api/serviceLinks'
 import './ConversationWorkbench.css'
 
 // Temporary switch: the dialogue work-trace surface (执行轨迹) is hidden while
@@ -52,6 +53,7 @@ const LIVE_THINKING_FOLLOW_BOTTOM_THRESHOLD = 24
 const TASK_THINKING_FOLLOW_BOTTOM_THRESHOLD = 24
 
 export function ConversationWorkbench({
+  loadingDialogue,
   session,
   view,
   timeline,
@@ -87,7 +89,7 @@ export function ConversationWorkbench({
   onArchive,
   onOpenApplicationStore,
 }) {
-  const [input, setInput] = useState('')
+  const [input, setInput] = useDraftField(session?.id, '')
   const [draftAnswers, setDraftAnswers] = useState({})
   // userInputFlashSeq bumps on each composer submit so the 用户输入 card in the
   // orchestration graph replays a one-shot activation flash (keyed overlay span
@@ -119,7 +121,7 @@ export function ConversationWorkbench({
     el.style.height = 'auto'
     el.style.height = `${el.scrollHeight}px`
   }
-  useEffect(resizeTextarea, [input])
+  useEffect(resizeTextarea, [input, loadingDialogue])
   useEffect(() => {
     if (!moreMenuOpen && !abandonConfirmOpen) return undefined
     const onKeyDown = event => {
@@ -432,6 +434,8 @@ export function ConversationWorkbench({
     setDraftAnswers({})
   }
 
+  if (loadingDialogue) return <p role="status">{error || '正在加载会话…'}</p>
+
   return (
     <section className="conversation-workbench">
       <header className="cw-header">
@@ -478,7 +482,7 @@ export function ConversationWorkbench({
             <span className="cw-drawer-btn-label">工作空间</span>
           </button>
           <a
-            href="http://127.0.0.1:5173/"
+            href={agentSquareUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="cw-store-btn"

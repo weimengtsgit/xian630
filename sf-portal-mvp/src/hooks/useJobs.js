@@ -28,6 +28,8 @@ export function useJobs() {
   // `getRecords(stepId, attempt)`.
   const [streamRecords, setStreamRecords] = useState([])
   const [artifacts, setArtifacts] = useState([])
+  const [projection, setProjection] = useState(null)
+  const hydrationRef = useRef(0)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
@@ -56,6 +58,8 @@ export function useJobs() {
   const focusSelectionSetRef = useRef(false)
 
   const clearActiveJob = useCallback(() => {
+    hydrationRef.current++
+    setProjection(null)
     activeJobIdRef.current = null
     setActiveJob(null)
     setSteps([])
@@ -75,6 +79,7 @@ export function useJobs() {
       return
     }
     const jobId = job.id
+    const hydration = ++hydrationRef.current
     activeJobIdRef.current = jobId
     setActiveJob(job)
     setSelectedStepId(null)
@@ -92,13 +97,19 @@ export function useJobs() {
     // A history-dialogue switch may have selected another task while the old
     // request was in flight. Never paint the old job's details into the new
     // dialogue's task panel.
-    if (!mountedRef.current || activeJobIdRef.current !== jobId) return
+    if (!mountedRef.current || hydrationRef.current !== hydration || activeJobIdRef.current !== jobId) return
     const stepsList = Array.isArray(stepsData) ? stepsData : stepsData.steps || []
     setSteps(stepsList)
     setSummary(Array.isArray(summaryData) ? summaryData : summaryData.steps || [])
     setCollaborationPlan(collaborationPlanData)
     const arts = Array.isArray(artifactsData) ? artifactsData : artifactsData.artifacts || []
     setArtifacts(arts)
+    setProjection({
+      jobId,
+      dialogueId: job.dialogue_id,
+      previewStep: stepsList.find(s => s.kind === 'design_contract' && s.status === 'waiting_user')?.id,
+      key: JSON.stringify([arts, stepsList.map(s => [s.id, s.attempt, s.status])]),
+    })
   }, [clearActiveJob])
 
   // -------------------------------------------------------------------------
@@ -360,6 +371,7 @@ export function useJobs() {
 
     const unsubscribe = subscribeFactoryEvents(onEvent, {
       onError: () => scheduleResync(),
+      onReconnect: () => scheduleResync(),
     })
 
     const onVisibility = () => {
@@ -417,6 +429,7 @@ export function useJobs() {
     summary,
     collaborationPlan,
     artifacts,
+    projection,
     loading,
     error,
     refresh,

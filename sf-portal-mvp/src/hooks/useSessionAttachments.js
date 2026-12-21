@@ -1,6 +1,22 @@
 import { useCallback, useState } from 'react'
 import { factoryApi } from '../api/client'
 
+// Keep unsent drafts in memory while the workbench switches sessions. A late
+// upload or send completion must update only the composer where it started.
+export function useDraftField(dialogueId, initial) {
+  const key = dialogueId || ''
+  const [fields, setFields] = useState({})
+  const update = useCallback(value => {
+    setFields(prev => ({
+      ...prev,
+      [key]: typeof value === 'function' ? value(prev[key] ?? initial) : value,
+    }))
+  }, [key, initial])
+  return [fields[key] ?? initial, update]
+}
+
+const noFiles = []
+
 // useSessionAttachments manages the pending attachments a user has pinned to the
 // composer for the CURRENT message. It is per-render-call local state: each
 // pinned file is either uploaded immediately (dialogueId known) or staged
@@ -9,8 +25,8 @@ import { factoryApi } from '../api/client'
 // full chip list (id/file/attachment/name/status) for the composer. clearPending
 // resets the chips once the message is submitted.
 export function useSessionAttachments({ dialogueId, focusKey }) {
-  const [pending, setPending] = useState([])
-  const [uploading, setUploading] = useState(false)
+  const [pending, setPending] = useDraftField(dialogueId, noFiles)
+  const [uploading, setUploading] = useDraftField(dialogueId, false)
   const addFiles = useCallback(async files => {
     const list = Array.from(files || [])
     if (!list.length) return []
@@ -31,9 +47,9 @@ export function useSessionAttachments({ dialogueId, focusKey }) {
     } finally {
       setUploading(false)
     }
-  }, [dialogueId, focusKey])
-  const removePending = useCallback(id => setPending(prev => prev.filter(item => item.id !== id)), [])
-  const clearPending = useCallback(() => setPending([]), [])
+  }, [dialogueId, focusKey, setPending, setUploading])
+  const removePending = useCallback(id => setPending(prev => prev.filter(item => item.id !== id)), [setPending])
+  const clearPending = useCallback(() => setPending([]), [setPending])
   const attachmentIds = pending.filter(item => item.attachment && item.attachment.id).map(item => item.attachment.id)
   return { pending, uploading, addFiles, removePending, clearPending, attachmentIds }
 }

@@ -42,6 +42,8 @@ func (s *Store) GetDialogueSession(ctx context.Context, id string) (*model.Dialo
 	return d, nil
 }
 
+const dialogueSessionOrder = "d.created_at DESC, d.id DESC"
+
 // ListDialogueSessions returns dialogue sessions newest-first by creation time.
 // 会话列表是历史导航，不应因某个旧会话后续执行、重试或状态刷新而改变顺序。
 // limit <= 0 defaults to 50; limit > 200 is capped to 200.
@@ -54,8 +56,8 @@ func (s *Store) ListDialogueSessions(ctx context.Context, limit int) ([]model.Di
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT `+dialogueSessionCols+`
-FROM dialogue_sessions
-ORDER BY created_at DESC, id DESC
+FROM dialogue_sessions d
+ORDER BY `+dialogueSessionOrder+`
 LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -70,6 +72,51 @@ LIMIT ?`, limit)
 		if d != nil {
 			out = append(out, *d)
 		}
+	}
+	return out, rows.Err()
+}
+
+// DialogueSummary holds navigation data only. A nil name means the linked
+// record is absent. An empty name still displays a fallback label in SessionNav.
+type DialogueSummary struct {
+	ID              string
+	InitialPrompt   string
+	Status          model.DialogueStatus
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	RequirementJSON *string
+	ApplicationName *string
+	AgentName       *string
+	JobName         *string
+}
+
+// ListDialogueSummaries uses the same ordering as ListDialogueSessions.
+// Join only by primary keys to keep one row per session, even for multiple jobs.
+func (s *Store) ListDialogueSummaries(ctx context.Context, limit int) ([]DialogueSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT d.id, d.initial_prompt, d.status, d.created_at, d.updated_at,
+       c.requirement_json, a.name, g.name, j.app_name
+FROM dialogue_sessions d
+LEFT JOIN clarification_sessions c ON c.id = d.clarification_session_id
+LEFT JOIN applications a ON a.id = d.resolved_application_id
+LEFT JOIN agents g ON g.id = d.created_agent_id
+LEFT JOIN jobs j ON j.id = c.created_job_id AND d.intent = ?
+ORDER BY `+dialogueSessionOrder+`
+LIMIT ?`, model.DialogueIntentApplicationGeneration, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DialogueSummary
+	for rows.Next() {
+		var d DialogueSummary
+		var created, updated int64
+		if err := rows.Scan(&d.ID, &d.InitialPrompt, &d.Status, &created, &updated,
+			&d.RequirementJSON, &d.ApplicationName, &d.AgentName, &d.JobName); err != nil {
+			return nil, err
+		}
+		d.CreatedAt, d.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
+		out = append(out, d)
 	}
 	return out, rows.Err()
 }

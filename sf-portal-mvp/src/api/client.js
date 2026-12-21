@@ -215,8 +215,8 @@ export const factoryApi = {
   // outcomes: existing-app reuse, application generation (child clarification),
   // and business-agent drafting. Every method returns a composed DialogueView
   // (or a list of them). Path/methods mirror the backend routes exactly.
-  listDialogues: () => request('/api/dialogues'),
-  getDialogue: id => request(`/api/dialogues/${id}`),
+  listDialogues: () => request('/api/dialogues?view=summary'),
+  getDialogue: (id, signal) => request(`/api/dialogues/${id}`, { signal }),
   // createDialogue creates a brand-new dialogue from the user's first prompt.
   // It accepts EITHER a plain JSON body ({initialPrompt}) OR, when one or more
   // files are attached to that very first message, a multipart/form-data body
@@ -225,14 +225,15 @@ export const factoryApi = {
   // the composer stages such files locally, so the only way to deliver them is
   // to upload them as part of the dialogue creation. The backend shares the
   // same credential/classification/10MiB boundary as the follow-up upload.
-  createDialogue: ({ initialPrompt, files }) => {
+  createDialogue: ({ initialPrompt, files, clientRequestId }) => {
     if (Array.isArray(files) && files.length) {
       const form = new FormData()
       form.append('prompt', initialPrompt)
+      if (clientRequestId) form.append('clientRequestId', clientRequestId)
       for (const file of files) form.append('files', file)
       return requestMultipart('/api/dialogues', form)
     }
-    return request('/api/dialogues', { method: 'POST', body: JSON.stringify({ prompt: initialPrompt }) })
+    return request('/api/dialogues', { method: 'POST', body: JSON.stringify({ prompt: initialPrompt, clientRequestId }) })
   },
   deleteDialogue: id => request(`/api/dialogues/${id}`, { method: 'DELETE' }),
   // archiveDialogue sets a dialogue's status to `archived`. The backend endpoint

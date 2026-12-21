@@ -12,6 +12,11 @@ COPY sf-portal-mvp/ ./
 # via build arg to bake an absolute origin instead.
 ARG VITE_FACTORY_API_BASE_URL=""
 ENV VITE_FACTORY_API_BASE_URL=${VITE_FACTORY_API_BASE_URL}
+# 同机部署默认使用门户主机，跨主机或反向代理部署时传入完整 URL。
+ARG VITE_AGENT_SQUARE_URL=""
+ARG VITE_AGENT_PIPELINE_URL=""
+ENV VITE_AGENT_SQUARE_URL=${VITE_AGENT_SQUARE_URL}
+ENV VITE_AGENT_PIPELINE_URL=${VITE_AGENT_PIPELINE_URL}
 RUN npm run build
 
 FROM docker.m.daocloud.io/library/nginx:1.27-alpine
